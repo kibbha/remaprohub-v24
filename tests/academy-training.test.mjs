@@ -27,3 +27,10 @@ assert.ok(app.includes("contextHelp:'Contextual help'"));
 assert.ok(app.includes("contextHelp:'Kontexthilfe'"));
 assert.ok(app.includes("contextHelp:'Aiuto contestuale'"));
 assert.ok(app.includes('academyChromeText().contextCopied'));
+
+// No-account pilot training must not initialize the live session or publish data.
+const demoSource=fs.readFileSync(new URL('../src/app.js',import.meta.url),'utf8');
+if(!demoSource.includes('id="pilot-training-start"')||
+   !demoSource.includes("state.view=isOfflinePilotDemo()?'sale':'academy'")||
+   !/async function init\(\)\{\s*if\(isOfflinePilotDemo\(\)\)\{[\s\S]*?render\(\);return;[\s\S]*?await initializePosSessionStorage/.test(demoSource)||
+   !/async function trackTrainingProgress[^\n]*\n\s*if\(isOfflinePilotDemo\(\)\)return;/.test(demoSource)) throw new Error('Pilot offline training isolation failed');

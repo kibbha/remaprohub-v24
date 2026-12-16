@@ -6,3 +6,5 @@ dist/
 *.keystore
 app/
 android/
+
+/dist/pilot-web/

@@ -12,7 +12,7 @@ import {queuedPayload,queueRetryDelayMs,queueRetryDue,definitiveQueueRejection} 
 import {directOrderCart,renderDirectOrders} from './direct-orders.js';
 import {assertConsistentConfigurationRevision} from './configuration-revision.js';
 import {readPublishedBundle,readConfigurationSnapshot,readCachedConfigurationSnapshot,configurationSnapshotMatchesHead,applyPublishedBundle,publishedDeviceProfiles} from './configuration-bundle.js';
-import {normalizePosSettings,paymentAllowed} from './payment-policy.js';
+import {normalizePosSettings,paymentAllowed,requiresExternalSettlementConfirmation} from './payment-policy.js';
 import {customerDisplaySnapshot,publishCustomerDisplay,hardwareExtensionProfiles} from './customer-display.js';
 import {tapToPayCapabilities,startTapToPayPayment,tapToPayErrorMessage} from './tap-to-pay.js';
 
@@ -384,6 +384,21 @@ async function guardedPayment(task){
   state.paymentBusy=true;
   try{return await task()}finally{state.paymentBusy=false}
 }
+async function confirmExternalManualSettlement(method,context='',amount=0){
+  if(!requiresExternalSettlementConfirmation(method))return true;
+  // A connected integrated terminal must be settled by a real provider intent,
+  // not silently bypassed by a split-payment RPC.
+  if(state.bootstrap?.capabilities?.paymentProviders===true&&connectedTerminal(method)){
+    uiAlert('Paiement Carte/TWINT fractionné indisponible avec terminal intégré. Utilisez le parcours de paiement terminal standard.');
+    return false;
+  }
+  const label=method==='twint'?'TWINT':'carte';
+  return !!(await uiConfirm({
+    title:t('externalPaymentTitle'),
+    message:t('externalPaymentHint')+' '+label+(context?' · '+context:'')+' · '+money(amount),
+    danger:true
+  }));
+}
 async function payByMethod(method){
   if(!paymentAllowed(state.posSettings,method)){uiAlert('Ce moyen de paiement est désactivé dans le Hub.');return}
   if(method==='cash')return checkout(method);
@@ -392,9 +407,6 @@ async function payByMethod(method){
   if(matching&&state.bootstrap?.capabilities?.paymentProviders===true){
     return startTerminalPayment(method,matching);
   }
-  const label=method==='twint'?'TWINT':'carte';
-  const ok=await uiConfirm({title:t('externalPaymentTitle'),message:t('externalPaymentHint')+' '+label,danger:true});
-  if(!ok)return;
   return checkout(method);
 }
 
@@ -1490,7 +1502,13 @@ async function settleAllocatedSplit(order){
   if(groups.some(g=>!paymentAllowed(state.posSettings,g.method))){uiAlert('Un moyen de paiement est désactivé dans le Hub.');return}
   const modal=document.querySelector('#allocated-split-modal');
   const submit=modal?.querySelector('#allocated-split-submit');
-  if(submit)submit.disabled=true;
+  if(!submit||submit.disabled)return;
+  if(groups.some(g=>requiresExternalSettlementConfirmation(g.method))){
+    // A batch cannot safely record just the shares already charged after another
+    // terminal payment was refused; use the per-person flow instead.
+    uiAlert(t('externalSplitUseProgressive'));return;
+  }
+  submit.disabled=true;
   try{
     const device=await ensureDevice(),eventId=uuid();
     const r=await posFunction({
@@ -1631,9 +1649,19 @@ async function openProgressivePayment(){
     const label=modal.querySelector('#progressive-label')?.value?.trim()||('Personne '+(previous.length+1));
     const method=modal.querySelector('#progressive-method')?.value||'cash';
     if(!paymentAllowed(state.posSettings,method)){uiAlert('Ce moyen de paiement est désactivé dans le Hub.');return}
-    const tip=parseMoneyInput(modal.querySelector('#progressive-tip')?.value||'0');
-    const submit=modal.querySelector('#progressive-submit');if(submit){submit.disabled=true;submit.textContent='Encaissement…'}
+    const rawTip=parseMoneyInput(modal.querySelector('#progressive-tip')?.value||'0');
+    const tip=Number.isFinite(rawTip)&&rawTip>=0?rawTip:0;
+    const amount=Math.round([...modal.querySelectorAll('[data-progress-item-row]')].reduce((sum,row)=>{
+      const qty=Number(row.dataset.remainingQty)||0;
+      const selected=selections.find(i=>i.itemId===row.dataset.itemId)?.quantity||0;
+      return sum+(qty?(Number(row.dataset.remainingAmount)||0)*Math.min(selected,qty)/qty:0);
+    },0)*100)/100;
+    const submit=modal.querySelector('#progressive-submit');
+    if(!submit||submit.disabled||modal.dataset.paymentInFlight==='true')return;
+    modal.dataset.paymentInFlight='true';submit.disabled=true;
     try{
+      if(!(await confirmExternalManualSettlement(method,label,amount+tip))||!modal.isConnected)return;
+      submit.textContent='Encaissement…';
       const device=await ensureDevice(),eventId=uuid();
       const r=await posFunction({
         action:'pay_allocated_group',restaurantId:state.restaurant.id,orderId:order.id,clientEventId:eventId,
@@ -1652,6 +1680,9 @@ async function openProgressivePayment(){
       if(paid&&await uiConfirm({title:t('printPaymentReceipt'),message:String(paid.paymentReceiptNumber||''),confirmLabel:t('print')}))printProgressivePayment(order,paid);
     }catch(error){
       state.error=error.message||String(error);closeProgressiveModal();render();
+    }finally{
+      delete modal.dataset.paymentInFlight;
+      if(modal.isConnected)updateProgressiveTotal();
     }
   });
   updateProgressiveTotal();
@@ -1679,6 +1710,9 @@ async function splitCheckout(){
     remaining=Math.round((remaining-amount)*100)/100;
   }
   if(Math.abs(remaining)>0.01){uiAlert(t('splitTotalMismatch'));return}
+  if(payments.some(p=>requiresExternalSettlementConfirmation(p.method))){
+    uiAlert(t('externalSplitUseProgressive'));return;
+  }
   const device=await ensureDevice(),now=new Date(),orderId=state.activeOrderId||uuid(),saveEventId=uuid(),payEventId=uuid();
   const existing=currentServerOrder();
   if((!existing||existing.status==='open')&&!expiredServiceContinuity()){
@@ -2120,6 +2154,7 @@ async function checkout(method){
   if(expiredServiceContinuity()&&!currentServerOrder()){blockExpiredNewSale();return}
   if(standardPaymentBlocked()){uiAlert(progressivePaymentActive()?'Un paiement progressif est déjà en cours. Utilisez « Encaisser une personne ».':'Envoyez d’abord les nouveaux articles en production.');return}
   const tip=await askTip();if(tip===null)return;
+  if(!(await confirmExternalManualSettlement(method,'',cartTotal()+tip)))return;
   const device=await ensureDevice(),now=new Date();
 
   if(state.activeTableId||state.activeOrderId||state.serviceType==='dine_in'){
@@ -2226,6 +2261,7 @@ async function savePosAcademyTopic(topicId,status,stepIndex=null){
   const org=academyOrgId();if(currentSession()&&org)try{await academyFunction({action:'save',organizationId:org,restaurantId:state.restaurant?.id||'',application:topic.application,topicId:topic.id,contentVersion:ACADEMY_CONTENT_VERSION,status:row.status,stepIndex:row.step_index,metadata:{}})}catch{}
 }
 async function trackTrainingProgress(stepIndex,status='in_progress'){
+  if(isOfflinePilotDemo())return;
   const topic=academyTopic('pos-training');if(!topic)return;
   const resolvedStep=Math.max(0,Math.min(topic.steps.length,Math.trunc(Number(stepIndex)||0)));
   const row={application:'pos',topic_id:'pos-training',content_version:ACADEMY_CONTENT_VERSION,status,step_index:resolvedStep,updated_at:new Date().toISOString(),metadata:{training:true}};
@@ -2237,6 +2273,7 @@ async function trackTrainingProgress(stepIndex,status='in_progress'){
   }catch{}
 }
 
+const optionalPosAiEnabled=()=>globalThis.REMAPRO_OPTIONAL_AI_ENABLED===true;
 function posSupportCopy(){const copy={
 fr:{title:'Support ReMaPro',sub:'Signalez un problème, posez une question ou proposez une amélioration. Les agents IA ReMaPro analysent la demande et créent un suivi.',subject:'Sujet',message:'Décrivez votre demande',send:'Envoyer au support',recent:'Mes demandes',empty:'Aucune demande pour le moment.',loading:'Analyse en cours…',signin:'Connectez-vous pour contacter le support.',reply:'Réponse ReMaPro',priority:'Priorité',status:'Statut',sent:'Demande envoyée.',open:'Ouvrir',back:'Retour aux demandes',conversation:'Conversation',answer:'Répondre',resolve:'Marquer résolu',resolved:'Résolu',you:'Vous',ai:'ReMaPro IA',operator:'Support ReMaPro',system:'Système'},
 en:{title:'ReMaPro Support',sub:'Report a problem, ask a question or suggest an improvement. ReMaPro AI agents analyse the request and track it.',subject:'Subject',message:'Describe your request',send:'Send to support',recent:'My requests',empty:'No requests yet.',loading:'Analysing…',signin:'Sign in to contact support.',reply:'ReMaPro reply',priority:'Priority',status:'Status',sent:'Request sent.',open:'Open',back:'Back to requests',conversation:'Conversation',answer:'Reply',resolve:'Mark resolved',resolved:'Resolved',you:'You',ai:'ReMaPro AI',operator:'ReMaPro Support',system:'System'},
@@ -2244,7 +2281,7 @@ de:{title:'ReMaPro Support',sub:'Problem melden, Frage stellen oder Verbesserung
 it:{title:'Supporto ReMaPro',sub:'Segnala un problema, fai una domanda o proponi un miglioramento. Gli agenti IA ReMaPro analizzano e seguono la richiesta.',subject:'Oggetto',message:'Descrivi la richiesta',send:'Invia al supporto',recent:'Le mie richieste',empty:'Nessuna richiesta per ora.',loading:'Analisi in corso…',signin:'Accedi per contattare il supporto.',reply:'Risposta ReMaPro',priority:'Priorità',status:'Stato',sent:'Richiesta inviata.',open:'Apri',back:'Torna alle richieste',conversation:'Conversazione',answer:'Rispondi',resolve:'Segna risolto',resolved:'Risolto',you:'Tu',ai:'ReMaPro IA',operator:'Supporto ReMaPro',system:'Sistema'}
 };return copy[academyLocale()]||copy.fr}
 function posSupportPanel(){
-  const u=posSupportCopy(),org=academyOrgId(),rid=state.restaurant?.id||'';
+  const u=posSupportCopy(),org=academyOrgId(),aiEnabled=optionalPosAiEnabled();
   if(!currentSession()||!org)return '<section class="academy-training-panel"><h2>'+u.title+'</h2><p class="muted">'+u.signin+'</p></section>';
   if(!state.support.loaded&&!state.support.loading)setTimeout(()=>refreshPosSupportTickets(),0);
   const selected=state.support.selectedTicket;
@@ -2256,18 +2293,18 @@ function posSupportPanel(){
       +'<button type="button" class="secondary" data-pos-support-back>← '+u.back+'</button>'
       +'<h3>'+esc(selected.subject)+'</h3><p class="muted">'+u.status+': '+esc(selected.status||'open')+' · '+u.priority+': '+esc(selected.priority||'normal')+'</p>'
       +'<h3>'+u.conversation+'</h3>'+(thread||'<p class="muted">'+u.loading+'</p>')
-      +(closed?'<div class="notice"><strong>'+u.resolved+'</strong></div>':
+      +(closed?'<div class="notice"><strong>'+u.resolved+'</strong></div>':!aiEnabled?'':
         '<form id="pos-support-reply-form"><label class="field"><span>'+u.answer+'</span><textarea name="message" maxlength="6000" rows="4" required placeholder="'+u.message+'"></textarea></label>'
         +'<div class="actions"><button class="primary" '+(state.support.conversationLoading?'disabled':'')+'>'+u.answer+'</button><button type="button" class="secondary" data-pos-support-resolve>'+u.resolve+'</button></div></form>')
       +'</section>';
   }
   const tickets=(state.support.tickets||[]).slice(0,8);
-  return '<section class="academy-training-panel pos-support-panel"><h2>'+u.title+'</h2><p class="muted">'+u.sub+'</p>'
+  return '<section class="academy-training-panel pos-support-panel"><h2>'+u.title+'</h2><p class="muted">'+(aiEnabled?u.sub:t('pilotSupportReadOnly'))+'</p>'
     +(state.support.error?'<div class="notice error">'+esc(state.support.error)+'</div>':'')
     +(state.support.lastReply?'<div class="notice"><strong>'+u.reply+'</strong><p>'+esc(state.support.lastReply)+'</p></div>':'')
-    +'<form id="pos-support-form"><label class="field"><span>'+u.subject+'</span><input name="subject" maxlength="180" required></label>'
+    +(aiEnabled?'<form id="pos-support-form"><label class="field"><span>'+u.subject+'</span><input name="subject" maxlength="180" required></label>'
     +'<label class="field"><span>'+u.message+'</span><textarea name="message" maxlength="6000" rows="5" required></textarea></label>'
-    +'<button class="primary" '+(state.support.loading?'disabled':'')+'>'+(state.support.loading?u.loading:u.send)+'</button></form>'
+    +'<button class="primary" '+(state.support.loading?'disabled':'')+'>'+(state.support.loading?u.loading:u.send)+'</button></form>':'')
     +'<h3>'+u.recent+'</h3><div class="academy-path-grid">'
     +(tickets.length?tickets.map(x=>'<article class="academy-path-card"><strong>'+esc(x.subject)+'</strong><small>'+esc((x.application||'pos').toUpperCase())+' · '+u.priority+': '+esc(x.priority||'normal')+' · '+u.status+': '+esc(x.status||'open')+'</small><button type="button" class="secondary" data-pos-support-open="'+esc(x.id)+'">'+u.open+'</button></article>').join(''):'<p class="muted">'+u.empty+'</p>')
     +'</div></section>';
@@ -2282,6 +2319,7 @@ async function refreshPosSupportTickets(){
   finally{state.support.loading=false;if(state.view==='academy')render()}
 }
 async function submitPosSupportTicket(form){
+  if(!optionalPosAiEnabled())return;
   const org=academyOrgId(),rid=state.restaurant?.id||'',d=new FormData(form),subject=String(d.get('subject')||'').trim(),message=String(d.get('message')||'').trim();
   if(!org||!subject||!message)return;
   state.support.loading=true;state.support.error='';state.support.lastReply='';render();
@@ -2301,6 +2339,7 @@ async function loadPosSupportConversation(ticketId){
   finally{state.support.conversationLoading=false;if(state.view==='academy')render()}
 }
 async function replyPosSupportConversation(form){
+  if(!optionalPosAiEnabled())return;
   const ticketId=state.support.selectedTicket?.id,org=academyOrgId(),rid=state.restaurant?.id||'',d=new FormData(form),message=String(d.get('message')||'').trim();
   if(!ticketId||!org||!message)return;
   state.support.conversationLoading=true;state.support.error='';
@@ -2374,7 +2413,7 @@ function bindPosAcademy(){
   document.getElementById('academy-manager-visibility')?.addEventListener('change',async e=>{const org=academyOrgId();if(!posOrgAdmin()||!org)return;e.target.disabled=true;try{const data=await academyFunction({action:'set_manager_visibility',organizationId:org,enabled:e.target.checked});state.academy.managerVisibility=!!data.managerVisibility;state.academy.loaded=false;await refreshPosAcademy()}catch{e.target.checked=!e.target.checked}finally{e.target.disabled=false}});
 }
 function bindTraining(){
-  document.getElementById('training-exit')?.addEventListener('click',()=>{state.trainingMode=false;state.view='academy';render()});
+  document.getElementById('training-exit')?.addEventListener('click',()=>{state.trainingMode=false;state.view=isOfflinePilotDemo()?'sale':'academy';render()});
   document.getElementById('training-reset')?.addEventListener('click',()=>{resetTraining();render()});
   document.getElementById('training-locale')?.addEventListener('change',e=>{state.academyLocale=e.target.value;localStorage.setItem('remapro-academy-lang',state.academyLocale);render()});
   const trainingLocale=document.getElementById('training-locale');if(trainingLocale)trainingLocale.value=academyLocale();
@@ -2389,6 +2428,10 @@ function bindTraining(){
 
 function posBrandLockup({auth=false,version=false}={}){
   return '<div class="brand-lockup '+(auth?'auth':'')+'" aria-label="ReMaPro POS"><img src="./assets/icon.svg" alt="" aria-hidden="true"><span class="brand-wordmark"><strong>ReMaPro</strong><b>POS</b></span>'+(version?'<small>v'+APP_VERSION+'</small>':'')+'</div>';
+}
+function isOfflinePilotDemo(){return globalThis.REMAPRO_PILOT_MODE===true&&!cloudConfigured()}
+function pilotDemoView(){
+  return `<div class="login-wrap"><section class="card">${posBrandLockup({auth:true})}<label class="field compact-language"><span>${t('language')}</span><select id="pos-language">${languageOptions()}</select></label><p>${t('pilotDemoDescription')}</p><button class="primary wide" type="button" id="pilot-training-start">${t('pilotTrainingStart')}</button></section></div>`;
 }
 function loginView(){return `<div class="login-wrap"><form class="card" id="login-form">${posBrandLockup({auth:true})}<p>${t('loginSubtitle')}</p><label class="field compact-language"><span>${t('language')}</span><select id="pos-language">${languageOptions()}</select></label>${!cloudConfigured()?'<div class="notice error">Configuration Supabase non injectée.</div>':''}${state.error?'<div class="notice error">'+esc(state.error)+'</div>':''}<label class="field">E-mail<input name="email" type="email" autocomplete="username" required></label><label class="field">Mot de passe<input name="password" type="password" autocomplete="current-password" required></label><button class="primary" type="submit" ${state.busy?'disabled':''}>${state.busy?'Connexion…':'Se connecter'}</button><button class="secondary wide" type="button" id="open-academy">? Académie / Aide</button><p class="muted">v${APP_VERSION}</p></form></div>`}
 function pickerView(){
@@ -2417,7 +2460,7 @@ function topbar(){
     <button type="button" class="service-sync-chip ${sync.tone}" data-sync-open aria-label="${t(sync.key,{count:sync.count})}">${t(sync.key,{count:sync.count})}</button>
     <details class="pos-more-menu"><summary aria-label="Plus d’options">•••</summary><div class="pos-more-panel">
       <div class="pos-more-title"><strong>ReMaPro POS</strong><small>${esc(state.restaurant.name)}</small></div>
-      <div class="pos-more-groups"><section><small>Service</small><div class="pos-more-nav"><button class="nav-tab ${state.view==='directOrders'?'active':''}" id="nav-direct-orders">${t('directOrders')}${pending?' <span class="nav-badge">'+pending+'</span>':''}</button><button class="nav-tab ${state.view==='tickets'?'active':''}" id="nav-tickets">Tickets</button><button class="nav-tab ${state.view==='report'?'active':''}" id="nav-report">Rapport</button></div></section><section><small>Matériel & équipe</small><div class="pos-more-nav"><button class="nav-tab ${state.view==='terminals'?'active':''}" id="nav-terminals">Terminaux</button><button class="nav-tab ${state.view==='printers'?'active':''}" id="nav-printers">Imprimantes</button><button class="nav-tab ${state.view==='team'?'active':''}" id="nav-team">Équipe</button></div></section></div>
+      <div class="pos-more-groups"><section><small>Service</small><div class="pos-more-nav"><button class="nav-tab ${state.view==='directOrders'?'active':''}" id="nav-direct-orders">${t('directOrders')}${pending?' <span class="nav-badge">'+pending+'</span>':''}</button><button class="nav-tab ${state.view==='tickets'?'active':''}" id="nav-tickets">Tickets</button><button class="nav-tab ${state.view==='report'?'active':''}" id="nav-report">Rapport</button></div></section><section><small>Matériel & équipe</small><div class="pos-more-nav">${state.bootstrap?.capabilities?.paymentProviders===true||state.terminals.length||state.terminalIntents.length?`<button class="nav-tab ${state.view==='terminals'?'active':''}" id="nav-terminals">Terminaux</button>`:''}<button class="nav-tab ${state.view==='printers'?'active':''}" id="nav-printers">Imprimantes</button><button class="nav-tab ${state.view==='team'?'active':''}" id="nav-team">Équipe</button></div></section></div>
       <div class="pos-more-status"><button class="queue queue-button ${state.queueCount?'has-pending':''}" id="nav-sync">${t(sync.key,{count:sync.count})}</button><span class="status"><span class="dot ${state.online?'online':''}"></span>${state.online?'En ligne':'Hors ligne'}</span></div>
       <label class="top-language"><span class="sr-only">${t('language')}</span><select id="pos-language">${languageOptions()}</select></label>
       <button class="secondary academy-help-context" id="academy-help-context">? Académie / Aide</button>
@@ -2686,6 +2729,10 @@ function mainView(){
 }
 function render(){
   document.documentElement.lang=language();
+  if(isOfflinePilotDemo()){
+    state.trainingMode=state.view==='training';
+    app.innerHTML=state.trainingMode?trainingView():pilotDemoView();wire();translateDom(app);return;
+  }
   publishCustomerDisplay(customerDisplaySnapshot({restaurant:state.restaurant,cart:state.cart,serviceType:state.serviceType,tableLabel:state.tableLabel,covers:state.covers,currency:state.restaurant?.currency||'CHF',activeOrderId:state.activeOrderId}));
   if(state.view==='academy'){app.innerHTML=academyView();wire();translateDom(app);return}
   if(state.view==='training'){state.trainingMode=true;app.innerHTML=trainingView();wire();translateDom(app);return}
@@ -2706,6 +2753,7 @@ function wire(){
   document.querySelectorAll('[data-mobile-panel]').forEach(b=>b.addEventListener('click',()=>{state.mobilePanel=b.dataset.mobilePanel;render()}));
   document.querySelector('#pos-language')?.addEventListener('change',e=>{const next=setLanguage(e.target.value);state.academyLocale=next;localStorage.setItem('remapro-academy-lang',next);render()});
   bindPosAcademy();bindTraining();
+  document.getElementById('pilot-training-start')?.addEventListener('click',()=>{if(!isOfflinePilotDemo())return;resetTraining();state.view='training';render()});
   document.querySelectorAll('#open-academy').forEach(b=>b.addEventListener('click',()=>{const context=!currentSession()?'login':!state.restaurant?'picker':state.operatorRequired&&!state.operator?'operator':!state.cashSession?'session':state.view;const topic=academyContextTopics('pos',context)[0];state.academy.selectedTopic=topic?.id||'';state.academy.selectedPath='';state.academy.troubleshoot='';state.view='academy';render()}));
   document.getElementById('academy-help-context')?.addEventListener('click',()=>{const topic=academyContextTopics('pos',state.view)[0];state.academy.selectedTopic=topic?.id||'';state.academy.selectedPath='';state.academy.troubleshoot='';state.view='academy';render()});
   document.querySelector('#login-form')?.addEventListener('submit',async e=>{e.preventDefault();state.busy=true;state.error='';render();const fd=new FormData(e.currentTarget);try{await signIn(fd.get('email'),fd.get('password'));await loadAccount()}catch(error){state.error=error.message||String(error);state.busy=false;render()}});
@@ -2801,6 +2849,10 @@ document.querySelector('#nav-sync')?.addEventListener('click',()=>{state.view='s
   document.querySelectorAll('[data-pay]').forEach(b=>b.addEventListener('click',()=>guardedPayment(()=>payByMethod(b.dataset.pay))));
 }
 async function init(){
+  if(isOfflinePilotDemo()){
+    if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
+    render();return;
+  }
   await initializePosSessionStorage();
   recordDiagnostic('device.state',{online:navigator.onLine,native:!!globalThis.Capacitor?.isNativePlatform?.(),platform:String(globalThis.Capacitor?.getPlatform?.()||navigator?.platform||'web'),appVersion:APP_VERSION});
   if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
