@@ -1,3 +1,4 @@
+import {optionalAiEnabled} from './pilot-profile.js';
 import {callRemaproAi} from './ai.js';
 import {photosFromFiles,takeDeliveryPhoto,pickDeliveryPhotos,disposeDeliveryPhotos} from './delivery-ai.js';
 
@@ -62,6 +63,7 @@ export function applyMenuScanRows(doc,rows,{pageId='',taxRate=8.1}={}){
   return{created,updated,skipped};
 }
 export function renderMenuScanPanel(restaurantId,doc){
+  if(!optionalAiEnabled())return '';
   context(restaurantId);
   const photoNames=scan.photos.map(p=>'<span class="pos-menu-scan-photo">'+esc(p.name)+'</span>').join(' ');
   const pages=(doc?.pages||[]).map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join('');
@@ -102,7 +104,7 @@ async function compressedImage(blob){
   }finally{bmp.close?.()}
 }
 export function bindMenuScanPanel(root,{restaurantId,getLayout,setLayout,onDirty,onRender}){
-  if(!root)return;
+  if(!root||!optionalAiEnabled())return;
   context(restaurantId);
   const refresh=()=>onRender?.();
   const add=photos=>{const accepted=(photos||[]).filter(p=>['image/jpeg','image/png','image/webp'].includes(p.type));const limit=MENU_SCAN_MAX_PHOTOS-scan.photos.length;scan.photos.push(...accepted.slice(0,limit));disposeDeliveryPhotos(accepted.slice(limit));scan.error='';refresh()};

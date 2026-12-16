@@ -1,3 +1,4 @@
+import {requireOptionalAi} from './pilot-profile.js';
 import {cloudFunction,uploadStorageObject} from './cloud.js';
 
 export const DELIVERY_AI_MAX_PHOTOS=8;
@@ -36,6 +37,7 @@ export async function pickDeliveryPhotos(){
 export function disposeDeliveryPhotos(photos=[]){for(const p of photos)if(p?.preview)try{URL.revokeObjectURL(p.preview)}catch{}}
 export async function analyzeDeliveryPhotos({restaurantId,analysisId,photos,language='fr',onProgress}){
   const list=(photos||[]).slice(0,DELIVERY_AI_MAX_PHOTOS);if(!restaurantId||!list.length)throw new Error('DELIVERY_PHOTOS_REQUIRED');
+  requireOptionalAi();
   const id=analysisId||uuid(),paths=[];
   for(let i=0;i<list.length;i++){
     const photo=list[i];if(photo.size>8_388_608)throw new Error('IMAGE_TOO_LARGE');

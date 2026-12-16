@@ -28,6 +28,8 @@ const two=applyMenuScanRows(drinks,[{name:'Coca',category:'Boissons',price:4,typ
 assert.equal(two.created,1);
 assert.equal(drinks.buttons[0].station,'bar');
 assert.equal(drinks.buttons[0].item.taxRate,2.6);
+assert.equal(renderMenuScanPanel('',drinks),'','menu OCR is omitted with no opt-in');
+globalThis.REMAPRO_OPTIONAL_AI_ENABLED=true;
 assert.match(renderMenuScanPanel('',drinks),/Scan Menu IA/);
 assert.throws(()=>applyMenuScanRows(drinks,[{name:'x',price:10,mode:'create'}],{taxRate:-1}),/TVA_INVALIDE/);
 console.log('menu-scan.test.mjs OK');

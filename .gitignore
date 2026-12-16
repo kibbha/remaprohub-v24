@@ -34,3 +34,5 @@ supabase/.temp/
 .DS_Store
 .idea/
 .vscode/
+
+/dist/pilot-web/

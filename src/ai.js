@@ -1,3 +1,4 @@
+import {requireOptionalAi} from './pilot-profile.js';
 import {financeTotals,stockAvailable} from './store.js';
 import {managerSnapshot} from './intelligence.js';
 import {cloudConfig,cloudConfigured,saveCloudConfig,disconnectCloud,cloudFunction} from './cloud.js';
@@ -34,6 +35,7 @@ export function buildAiContext(state,now=new Date()){
   };
 }
 export async function callRemaproAi(payload){
+  requireOptionalAi();
   if(!cloudConfigured())throw new Error('CLOUD_NOT_CONFIGURED');
   return cloudFunction('remapro-ai',payload);
 }

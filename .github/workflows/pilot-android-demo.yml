@@ -1,0 +1,54 @@
+name: ReMaPro HUB pilot demo APK
+
+on:
+  push:
+    branches: [pilot/hub-sans-ia]
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Test and prepare isolated Web assets
+        run: |
+          npm install --no-audit --no-fund
+          npm test
+          node tests/pilot-package.test.mjs
+          grep -F 'globalThis.REMAPRO_SUPABASE_URL="";' dist/pilot-web/runtime-config.js
+          node scripts/pilot-android-config.mjs hub capacitor
+          npx --no-install cap add android
+          node scripts/stamp-android-version.mjs
+          node scripts/pilot-android-config.mjs hub gradle
+          install -m 644 android-native/MainActivity.java android/app/src/main/java/com/remaprohub/app/MainActivity.java
+          npx --no-install cap sync android
+          node scripts/harden-android.mjs
+          grep -F 'globalThis.REMAPRO_SUPABASE_URL="";' android/app/src/main/assets/public/runtime-config.js
+      - name: Build test APK
+        working-directory: android
+        run: bash ./gradlew assembleDebug
+      - name: Verify side-by-side application ID and alignment
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$TOOLS/aapt" dump badging "$APK" | grep -F "name='com.remaprohub.pilothub'"
+          "$TOOLS/zipalign" -c -P 16 -v 4 "$APK"
+          cp "$APK" ReMaPro-HUB-Pilote-Demo.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReMaPro-HUB-Pilote-Demo
+          path: ReMaPro-HUB-Pilote-Demo.apk
+          if-no-files-found: error
+          retention-days: 3

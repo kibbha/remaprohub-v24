@@ -44,6 +44,17 @@ assert.equal(ctx.finance.day.revenue,120);
 assert.equal(ctx.operations.openTasks.length,1);
 assert.equal(ctx.stock.low[0].name,'Rice');
 
+const {optionalAiEnabled}=await import('../src/pilot-profile.js');
+const {analyzeDeliveryPhotos}=await import('../src/delivery-ai.js');
+assert.equal(optionalAiEnabled({}),false);
+assert.equal(optionalAiEnabled({REMAPRO_OPTIONAL_AI_ENABLED:'true'}),false);
+assert.equal(optionalAiEnabled({REMAPRO_OPTIONAL_AI_ENABLED:false}),false);
+assert.equal(optionalAiEnabled({REMAPRO_OPTIONAL_AI_ENABLED:true}),true);
+requested=null;
+await assert.rejects(callRemaproAi({action:'chat'}),/OPTIONAL_AI_DISABLED/);
+await assert.rejects(analyzeDeliveryPhotos({restaurantId:'rest',photos:[{id:'forbidden'}]}),/OPTIONAL_AI_DISABLED/);
+assert.equal(requested,null,'no AI request or photo upload with default profile');
+globalThis.REMAPRO_OPTIONAL_AI_ENABLED=true;
 const response=await callRemaproAi({action:'chat',question:'Status?',language:'fr',context:ctx});
 assert.equal(response.answer,'OK');
 assert.equal(requested.url,'https://project.supabase.co/functions/v1/remapro-ai');
