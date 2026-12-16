@@ -2,6 +2,12 @@ const uid=prefix=>prefix+'_'+crypto.randomUUID();
 const clone=value=>JSON.parse(JSON.stringify(value));
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,Number(v)||0));
+const isRecord=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+function fitRect(rect,canvas,minSize,defaultWidth,defaultHeight){
+  const w=clamp(rect.w||defaultWidth,minSize,canvas.width);
+  const h=clamp(rect.h||defaultHeight,minSize,canvas.height);
+  return {x:clamp(rect.x,0,canvas.width-w),y:clamp(rect.y,0,canvas.height-h),w,h};
+}
 const allowedTypes=new Set(['table','bar','wall','door','kitchen','toilet','banquette','label']);
 const allowedShapes=new Set(['round','square','rect','high','oval']);
 
@@ -15,7 +21,7 @@ export function emptyFloorPlan(name='Service habituel'){
   };
 }
 export function normalizeFloorPlan(input){
-  const src=input&&typeof input==='object'?clone(input):emptyFloorPlan();
+  const src=isRecord(input)?clone(input):emptyFloorPlan();
   const canvasSrc=src.canvas&&typeof src.canvas==='object'?src.canvas:{};
   const doc={
     schemaVersion:1,
@@ -29,15 +35,17 @@ export function normalizeFloorPlan(input){
     zones:Array.isArray(src.zones)?src.zones:[],
     elements:Array.isArray(src.elements)?src.elements:[]
   };
-  doc.zones=doc.zones.slice(0,30).map((z,i)=>({
+  doc.zones=doc.zones.filter(isRecord).slice(0,30).map((z,i)=>({
     id:String(z.id||uid('zone')),name:String(z.name||('Zone '+(i+1))).slice(0,80),
-    x:clamp(z.x,0,doc.canvas.width-80),y:clamp(z.y,0,doc.canvas.height-80),
-    w:clamp(z.w||400,80,doc.canvas.width),h:clamp(z.h||300,80,doc.canvas.height),
+    ...fitRect(z,doc.canvas,80,400,300),
     color:String(z.color||'#f3eadf').slice(0,32)
   }));
-  if(!doc.zones.length)doc.zones=emptyFloorPlan().zones;
+  if(!doc.zones.length){
+    const [zone]=emptyFloorPlan().zones;
+    doc.zones=[{...zone,...fitRect({x:20,y:20},doc.canvas,80,doc.canvas.width-40,doc.canvas.height-40)}];
+  }
   const zoneIds=new Set(doc.zones.map(z=>z.id));
-  doc.elements=doc.elements.slice(0,400).map((e,i)=>{
+  doc.elements=doc.elements.filter(isRecord).slice(0,400).map((e,i)=>{
     const type=allowedTypes.has(String(e.type))?String(e.type):'label';
     const table=type==='table';
     const shape=allowedShapes.has(String(e.shape))?String(e.shape):(table?'round':'rect');
@@ -45,11 +53,9 @@ export function normalizeFloorPlan(input){
       id:String(e.id||uid('element')),
       type,tableId:table?String(e.tableId||crypto.randomUUID()):'',
       label:String(e.label||(table?'Table '+(i+1):type)).slice(0,80),
-      seats:table?clamp(Math.round(e.seats||2),0,99):0,
+      seats:table?clamp(Math.round(e.seats??2),0,99):0,
       zoneId:zoneIds.has(String(e.zoneId))?String(e.zoneId):doc.zones[0].id,
-      x:clamp(e.x,0,doc.canvas.width-30),y:clamp(e.y,0,doc.canvas.height-30),
-      w:clamp(e.w||(table?110:160),30,doc.canvas.width),
-      h:clamp(e.h||(table?80:70),30,doc.canvas.height),
+      ...fitRect(e,doc.canvas,30,table?110:160,table?80:70),
       rotation:clamp(e.rotation,-180,180),shape,
       color:String(e.color||(table?'#fffaf5':'#dfd2c5')).slice(0,32),
       active:e.active!==false
@@ -122,21 +128,40 @@ export function bindFloorPlanEditor(root,{getPlans,setPlans,getPlanId,setPlanId,
   root.querySelectorAll('[data-floor-element]').forEach(el=>{
     el.addEventListener('click',()=>{setElementId?.(el.dataset.floorElement);onRender?.()});
     el.addEventListener('pointerdown',event=>{
-      if(event.button!==0)return;
+      if(event.button!==0||event.isPrimary===false)return;
       const id=el.dataset.floorElement,plan=current();if(!plan)return;
       const doc=normalizeFloorPlan(plan.draft_document||plan.published_document),target=doc.elements.find(x=>x.id===id),canvas=root.querySelector('#floorPlanCanvas');
-      if(!target||!canvas)return;event.preventDefault();el.setPointerCapture?.(event.pointerId);setElementId?.(id);
-      const rect=canvas.getBoundingClientRect(),startX=event.clientX,startY=event.clientY,origX=target.x,origY=target.y;
+      if(!target||!canvas)return;
+      const rect=canvas.getBoundingClientRect();if(!rect.width||!rect.height)return;
+      event.preventDefault();el.setPointerCapture?.(event.pointerId);setElementId?.(id);
+      const {pointerId,clientX:startX,clientY:startY}=event,origX=target.x,origY=target.y;
+      const position=(x,y)=>{
+        el.style.left=(x/doc.canvas.width*100)+'%';el.style.top=(y/doc.canvas.height*100)+'%';
+      };
       const move=e=>{
+        if(e.pointerId!==pointerId)return;
         const dx=(e.clientX-startX)/rect.width*doc.canvas.width,dy=(e.clientY-startY)/rect.height*doc.canvas.height;
         target.x=clamp(origX+dx,0,doc.canvas.width-target.w);target.y=clamp(origY+dy,0,doc.canvas.height-target.h);
-        el.style.left=(target.x/doc.canvas.width*100)+'%';el.style.top=(target.y/doc.canvas.height*100)+'%';
+        position(target.x,target.y);
       };
-      const up=()=>{
-        el.removeEventListener('pointermove',move);el.removeEventListener('pointerup',up);el.removeEventListener('pointercancel',up);
-        setPlans?.(plans().map(x=>x.id===plan.id?{...x,draft_document:normalizeFloorPlan(doc)}:x));onDirty?.();onRender?.();
+      const cleanup=()=>{
+        el.removeEventListener('pointermove',move);el.removeEventListener('pointerup',up);
+        el.removeEventListener('pointercancel',cancel);el.removeEventListener('lostpointercapture',cancel);
       };
-      el.addEventListener('pointermove',move);el.addEventListener('pointerup',up);el.addEventListener('pointercancel',up);
+      const cancel=e=>{
+        if(e.pointerId!==pointerId)return;
+        cleanup();position(origX,origY);onRender?.();
+      };
+      const up=e=>{
+        if(e.pointerId!==pointerId)return;
+        cleanup();
+        if(target.x!==origX||target.y!==origY){
+          setPlans?.(plans().map(x=>x.id===plan.id?{...x,draft_document:normalizeFloorPlan(doc)}:x));onDirty?.();
+        }
+        onRender?.();
+      };
+      el.addEventListener('pointermove',move);el.addEventListener('pointerup',up);
+      el.addEventListener('pointercancel',cancel);el.addEventListener('lostpointercapture',cancel);
     });
   });
   root.querySelectorAll('[data-floor-prop]').forEach(input=>input.addEventListener('change',()=>updateDoc(doc=>{

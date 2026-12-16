@@ -31,3 +31,36 @@ assert.ok(edge.includes('action==="merge_order_table"'));
 assert.ok(edge.includes('action==="unmerge_order_table"'));
 assert.ok(edge.includes('linked_table_ids'));
 console.log('ReMaPro visual floor-plan checks passed');
+
+const {normalizeFloorPlan,bindFloorPlanEditor}=await import('../src/floor-plan.js');
+const floorFixture={canvas:{width:600,height:400},zones:[{id:'zone',x:570,y:370,w:180,h:160},null],elements:[{id:'table',type:'table',tableId:'t1',zoneId:'zone',x:580,y:380,w:160,h:100,seats:0},null]};
+const bounded=normalizeFloorPlan(floorFixture);
+assert.equal(bounded.zones.length,1,'malformed zones are ignored');
+assert.equal(bounded.elements.length,1,'malformed elements are ignored');
+assert.deepEqual([bounded.zones[0].x,bounded.zones[0].y],[420,240]);
+assert.deepEqual([bounded.elements[0].x,bounded.elements[0].y,bounded.elements[0].seats],[440,300,0]);
+assert.deepEqual(normalizeFloorPlan(bounded),bounded,'saving twice must preserve normalized geometry');
+assert.deepEqual([normalizeFloorPlan({canvas:{width:600,height:400}}).zones[0].w,normalizeFloorPlan({canvas:{width:600,height:400}}).zones[0].h],[560,360]);
+
+function makePointerFixture(){
+  const listeners=new Map(),node={dataset:{floorElement:'item'},style:{left:'10%',top:'10%'},setPointerCapture(){},addEventListener(n,cb){listeners.set(n,cb)},removeEventListener(n,cb){if(listeners.get(n)===cb)listeners.delete(n)}};
+  const doc=normalizeFloorPlan({canvas:{width:600,height:400},zones:[{id:'z'}],elements:[{id:'item',zoneId:'z',x:60,y:40,w:100,h:80}]});
+  let plans=[{id:'p',draft_document:doc}],dirty=0;
+  const root={querySelectorAll:s=>s==='[data-floor-element]'?[node]:[],querySelector:s=>s==='#floorPlanCanvas'?{getBoundingClientRect:()=>({width:300,height:200})}:null};
+  bindFloorPlanEditor(root,{getPlans:()=>plans,setPlans:p=>{plans=p},getPlanId:()=> 'p',onDirty:()=>dirty++});
+  return {node,fire:(type,props={})=>listeners.get(type)?.({pointerId:1,button:0,clientX:0,clientY:0,preventDefault(){},...props}),result:()=>({dirty,target:plans[0].draft_document.elements[0]})};
+}
+const cancelled=makePointerFixture();
+cancelled.fire('pointerdown');cancelled.fire('pointermove',{clientX:30});cancelled.fire('pointercancel');
+assert.equal(cancelled.result().dirty,0,'interrupted touches must not save a partial drag');
+assert.equal(cancelled.result().target.x,60);
+assert.equal(cancelled.node.style.left,'10%');
+const moved=makePointerFixture();
+moved.fire('pointerdown');moved.fire('pointermove',{pointerId:2,clientX:60});moved.fire('pointerup',{pointerId:2});
+assert.equal(moved.result().dirty,0,'a second touch must not move or finish this drag');
+moved.fire('pointermove',{clientX:400,clientY:400});moved.fire('pointerup');
+assert.deepEqual([moved.result().target.x,moved.result().target.y,moved.result().dirty],[500,320,1]);
+const tapped=makePointerFixture();
+tapped.fire('pointerdown');tapped.fire('pointerup');
+assert.equal(tapped.result().dirty,0,'selecting an element must not dirty the plan');
+console.log('Floor geometry and tablet pointer regression checks passed');
