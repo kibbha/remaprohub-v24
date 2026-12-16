@@ -160,9 +160,12 @@ export function buildReceiptText(receipt,{restaurantName='ReMaPro POS',currency=
   return rows.join('\n');
 }
 
+const productionItemAtStation=(item,station)=>item?.station_snapshot===station||modifierRoutes(item?.modifiers,station);
+export const productionStationsForItem=item=>['kitchen','bar'].filter(station=>productionItemAtStation(item,station));
+
 export function buildProductionText(order,{station='kitchen',width=42}={}){
   width=Math.max(24,Math.min(80,Number(width)||42));
-  const items=(Array.isArray(order?.items)?order.items:[]).filter(i=>station==='all'||i.station_snapshot===station||modifierRoutes(i.modifiers,station));
+  const items=(Array.isArray(order?.items)?order.items:[]).filter(i=>station==='all'||productionItemAtStation(i,station));
   const title=station==='bar'?'BAR':'CUISINE';
   const rows=[
     center(title,width),

@@ -1,7 +1,7 @@
 import {parseCashAmount,mergePendingOrders,closingChecks,syncIndicator} from './service-flow.js';
 import {cloudConfigured,initializePosSessionStorage,signIn,signOut,currentSession,currentOperatorSession,saveOperatorSession,clearOperatorSession,loadIdentity,accessibleRestaurants,subscriptionAccessForIdentity,posFunction,academyFunction,supportFunction} from './cloud.js';
 import {kvGet,kvSet,kvDelete,queuePut,queueDelete,queueAll,uuid} from './db.js';
-import {discoverNativePrinters,printEscPosText,buildReceiptText,buildProductionText,buildTestText,nativePrinterReady} from './printer.js';
+import {discoverNativePrinters,printEscPosText,buildReceiptText,buildProductionText,productionStationsForItem,buildTestText,nativePrinterReady} from './printer.js';
 import {publishedLayout,productById,itemForButton,buttonById,pageButtons,categoriesForPage,categoryNavigationForPage,configurationForButton,availabilityKeyForButton,availabilityConfigForButton,modifierPriceDelta,modifierSummary,productionModifierSummary,modifierRoutesToStation} from './layout.js';
 import {renderAcademyCenter,academyContextTopics,academyTopic,loadLocalAcademyProgress,saveLocalAcademyProgress,mergeAcademyProgress,startAcademyTour,ensureAcademyStyles} from './academy.js';
 import {ACADEMY_CONTENT_VERSION} from './academy-content.js';
@@ -649,18 +649,26 @@ async function autoPrintProductionItems(orderId,sentIds){
   }
 }
 async function smartPrintProduction(order){
-  const roles=[...new Set((order.items||[]).map(i=>i.station_snapshot).filter(x=>['kitchen','bar'].includes(x)))];
+  const items=Array.isArray(order.items)?order.items:[];
+  const roles=[...new Set(items.flatMap(productionStationsForItem))];
   if(!roles.length)return printProductionOrder(order);
-  let nativeDone=false;
+  const printedRoles=new Set();
   for(const role of roles){
     const printer=activePrinter(role);
     if(!printer||printer.connection_type==='system')continue;
     try{
       await printEscPosText(printer,buildProductionText(order,{station:role,width:printer.chars_per_line}));
-      await markPrinter(printer,'online');nativeDone=true;
+      printedRoles.add(role);
+      await markPrinter(printer,'online');
     }catch(error){await markPrinter(printer,'error');recordDiagnostic('printer.error',{role,connectionType:String(printer.connection_type||''),message:error.message||String(error)});state.error='Impression '+printerRoleLabel(role)+' impossible : '+(error.message||String(error))}
   }
-  if(!nativeDone)printProductionOrder(order);
+  const remaining=items.flatMap(item=>{
+    const stations=productionStationsForItem(item);
+    if(!stations.length)return [item];
+    return stations.filter(station=>!printedRoles.has(station))
+      .map(station=>({...item,station_snapshot:station,printStation:station}));
+  });
+  if(remaining.length)printProductionOrder({...order,items:remaining});
 }
 
 async function refreshProductionQueue(){
@@ -1283,7 +1291,10 @@ function printSplitPayment(receipt,payment){
 }
 function printProductionOrder(order){
   const items=Array.isArray(order.items)?order.items:[];
-  const itemRows=items.map(i=>'<div class="print-production-line"><strong>'+Number(i.quantity||1)+'× '+esc(i.name_snapshot)+'</strong><small>'+(i.station_snapshot==='bar'?'BAR':'CUISINE')+' · '+esc(i.kitchen_status)+(productionModifierSummary(i.modifiers)?' · '+esc(productionModifierSummary(i.modifiers)):i.note?' · '+esc(i.note):'')+'</small></div>').join('');
+  const itemRows=items.map(i=>{
+    const details=productionModifierSummary(i.modifiers,i.printStation)||(i.note||'');
+    return '<div class="print-production-line"><strong>'+Number(i.quantity||1)+'× '+esc(i.name_snapshot)+'</strong><small>'+(i.station_snapshot==='bar'?'BAR':'CUISINE')+' · '+esc(i.kitchen_status)+(details?' · '+esc(details):'')+'</small></div>';
+  }).join('');
   const body='<div class="print-meta"><div class="production-title">'+esc(order.table_label||order.service_type||'Commande')+'</div><div>'+new Date().toLocaleString('fr-CH')+'</div></div><hr><div class="print-lines">'+itemRows+'</div>';
   printHtml('BON PRODUCTION',body);
 }
