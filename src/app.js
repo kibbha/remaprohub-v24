@@ -849,10 +849,24 @@ async function flushQueueInternal({force=false}={}){
   if(confirmed&&!state.queueCount){state.syncConfirmedAt=state.syncLastRun;await kvSet('syncConfirmedAt:'+state.restaurant.id,state.syncConfirmedAt)}
   render();
 }
-async function flushQueue(options={}){
+let queueFlushAgain=false,queueFlushForce=false;
+async function flushQueue({force=false}={}){
+  queueFlushAgain=true;
+  queueFlushForce=queueFlushForce||force;
   if(queueFlushPromise)return queueFlushPromise;
-  queueFlushPromise=flushQueueInternal(options);
-  try{return await queueFlushPromise}finally{queueFlushPromise=null}
+  // An action can be queued after the active pass has already read its snapshot.
+  // Drain another pass serially instead of leaving the new action pending.
+  queueFlushPromise=(async()=>{
+    try{
+      do{
+        queueFlushAgain=false;
+        const runForce=queueFlushForce;
+        queueFlushForce=false;
+        await flushQueueInternal({force:runForce});
+      }while(queueFlushAgain);
+    }finally{queueFlushPromise=null}
+  })();
+  return queueFlushPromise;
 }
 async function queueCommand(action,payload,options={}){
   if(state.trainingMode)throw new Error('TRAINING_REAL_ACTION_BLOCKED');

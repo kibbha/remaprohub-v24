@@ -43,3 +43,24 @@ assert.match(sessionUI.sessionView(),/<button class="primary" type="submit" disa
 sessionUI.state.busy=false;
 assert.doesNotMatch(sessionUI.sessionView(),/<button class="primary" type="submit"[^>]*disabled/);
 assert.match(sessionUI.sessionView(),/>Ouvrir le service<\/button>/);
+
+let finishOpen;
+const callsDuringOpen=[];
+const drain=vm.createContext({
+  queueFlushPromise:null,
+  flushQueueInternal:async({force})=>{
+    callsDuringOpen.push(force);
+    if(callsDuringOpen.length===1)await new Promise(resolve=>{finishOpen=resolve});
+  }
+});
+const schedule=source.slice(source.indexOf('let queueFlushAgain='),source.indexOf('async function queueCommand('));
+vm.runInContext(schedule,drain);
+const openingPass=drain.flushQueue();
+const paymentPass=drain.flushQueue();
+const requestedRetry=drain.flushQueue({force:true});
+assert.deepEqual(callsDuringOpen,[false],'no parallel queue passes');
+finishOpen();
+await Promise.all([openingPass,paymentPass,requestedRetry]);
+assert.deepEqual(callsDuringOpen,[false,true],'new work and requested retry drain after open');
+await drain.flushQueue();
+assert.deepEqual(callsDuringOpen,[false,true,false]);
