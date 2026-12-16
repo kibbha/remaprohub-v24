@@ -34,3 +34,12 @@ testState.online=true;await context.closeSession('');assert.equal(calls.length,1
 await context.closeSession('112,50');assert.equal(calls.length,2);assert.equal(calls[1][0],'close_cash_session');assert.equal(calls[1][1].countedCash,112.5);assert.equal(testState.cashSession.status,'closing');
 await context.closeSession('112,50');assert.equal(calls.length,2,'closing cannot be queued twice');
 console.log('Actual POS session handlers: validation, draft/offline guards and double taps passed');
+
+const sessionView=source.slice(source.indexOf('function sessionView(){'),source.indexOf('function topbar(){'));
+const sessionUI=vm.createContext({state:{restaurant:{name:'Test'},busy:true},posBrandLockup:()=>'',t:key=>key,languageOptions:()=>'',esc:value=>String(value),dateKey:()=>'',closedSessionSummary:()=>''});
+vm.runInContext(sessionView,sessionUI);
+assert.match(sessionUI.sessionView(),/<input name="opening"[^>]*disabled/);
+assert.match(sessionUI.sessionView(),/<button class="primary" type="submit" disabled>serviceLoading<\/button>/);
+sessionUI.state.busy=false;
+assert.doesNotMatch(sessionUI.sessionView(),/<button class="primary" type="submit"[^>]*disabled/);
+assert.match(sessionUI.sessionView(),/>Ouvrir le service<\/button>/);
